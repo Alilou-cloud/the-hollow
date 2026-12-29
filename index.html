@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<html lang="ar">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>THE HOLLOW: MEMORY OF DARKNESS</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; user-select:none; -webkit-tap-highlight-color:transparent; }
+  html, body { width:100%; height:100%; overflow:hidden; background:#000; font-family: 'Georgia', serif; }
+  #game { display:block; width:100vw; height:100vh; image-rendering: pixelated; }
+  #hud { position:fixed; top:10px; left:10px; color:#aaa; font-size:14px; text-shadow:0 0 4px #000; pointer-events:none; }
+  #msg { position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); color:#c9b37a; font-size:20px; text-align:center; text-shadow:0 0 8px #000; opacity:0; transition:opacity .5s; pointer-events:none; }
+  .ctrl { position:fixed; bottom:20px; width:60px; height:60px; border-radius:50%; background:rgba(255,255,255,0.08); border:1px solid rgba(200,180,120,0.3); color:#c9b37a; font-size:22px; display:flex; align-items:center; justify-content:center; touch-action:manipulation; }
+  .ctrl:active { background:rgba(200,180,120,0.3); }
+  #left  { left:20px; }
+  #right { left:90px; }
+  #jump  { right:20px; bottom:20px; }
+  #action{ right:90px; bottom:90px; font-size:14px; }
+  #hide  { right:20px; bottom:90px; font-size:14px; }
+  #title { position:fixed; inset:0; background:#000; color:#c9b37a; display:flex; flex-direction:column; align-items:center; justify-content:center; z-index:10; cursor:pointer; }
+  #title h1 { font-size:28px; letter-spacing:4px; margin-bottom:10px; }
+  #title p  { font-size:13px; color:#777; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud">🕯️ THE HOLLOW</div>
+<div id="msg"></div>
+
+<div id="title">
+  <h1>THE HOLLOW</h1>
+  <p>Memory of Darkness</p>
+  <p style="margin-top:30px;">— اضغط للبدء —</p>
+</div>
+
+<button class="ctrl" id="left">◀</button>
+<button class="ctrl" id="right">▶</button>
+<button class="ctrl" id="jump">▲</button>
+<button class="ctrl" id="action">✋</button>
+<button class="ctrl" id="hide">👁</button>
+
+<script>
+/* =========================================================
+   THE HOLLOW — Prototype
+   ========================================================= */
+const cvs = document.getElementById('game');
+const ctx = cvs.getContext('2d');
+let W = 0, H = 0;
+function resize(){ W = cvs.width = innerWidth; H = cvs.height = innerHeight; }
+addEventListener('resize', resize); resize();
+
+// --- حالة الإدخال ---
+const keys = { left:false, right:false, jump:false, action:false, hide:false };
+function bind(id, k){
+  const el = document.getElementById(id);
+  const on = e => { e.preventDefault(); keys[k] = true; };
+  const off= e => { e.preventDefault(); keys[k] = false; };
+  el.addEventListener('touchstart', on); el.addEventListener('touchend', off);
+  el.addEventListener('mousedown', on);  el.addEventListener('mouseup', off);
+  el.addEventListener('mouseleave', off);
+}
+bind('left','left'); bind('right','right'); bind('jump','jump');
+bind('action','action'); bind('hide','hide');
+addEventListener('keydown', e=>{
+  if(e.key==='ArrowLeft'||e.key==='a') keys.left=true;
+  if(e.key==='ArrowRight'||e.key==='d') keys.right=true;
+  if(e.key==='ArrowUp'||e.key==='w'||e.key===' ') keys.jump=true;
+  if(e.key==='e') keys.action=true;
+  if(e.key==='Shift') keys.hide=true;
+});
+addEventListener('keyup', e=>{
+  if(e.key==='ArrowLeft'||e.key==='a') keys.left=false;
+  if(e.key==='ArrowRight'||e.key==='d') keys.right=false;
+  if(e.key==='ArrowUp'||e.key==='w'||e.key===' ') keys.jump=false;
+  if(e.key==='e') keys.action=false;
+  if(e.key==='Shift') keys.hide=false;
+});
+/* =========================================================
+   الفيزياء + اللاعب
+   ========================================================= */
+const GRAV = 1400;          // جاذبية
+const MOVE = 180;           // سرعة المشي
+const RUN  = 300;           // سرعة الجري
+const JUMP = 520;           // قوة القفز
+const CLIMB= 140;           // سرعة التسلق
+
+const player = {
+  x: 120, y: 300, w: 18, h: 34,
+  vx:0, vy:0, onGround:false, facing:1,
+  state:'idle', // idle, walk, run, jump, fall, climb, hang, hide, crawl
+  stamina:100, hiding:false, dead:false,
+  animT:0
+};
+
+const cam = { x:0, y:0, shake:0 };
+
+function showMsg(t, ms=2000){
+  const m = document.getElementById('msg');
+  m.textContent = t; m.style.opacity = 1;
+  clearTimeout(showMsg._t);
+  showMsg._t = setTimeout(()=> m.style.opacity = 0, ms);
+}
+
+/* =========================================================
+   العالم — المنصات + العناصر
+   ========================================================= */
+// كل عنصر: {type, x, y, w, h, ...}
+const world = {
+  platforms: [
+    // الأرض الرئيسية
+    {x:0, y:500, w:900, h:200},
+    // بعد الحفرة
+    {x:1100, y:500, w:700, h:200},
+    // منصة عالية للوصول للمفتاح
+    {x:1500, y:340, w:120, h:20},
+    // منصة أعلى
+    {x:1650, y:240, w:120, h:20},
+    // جدار للتسلق
+    {x:1800, y:200, w:30, h:300, climb:true},
+    // بعد التسلق
+    {x:1830, y:200, w:400, h:20},
+    // منطقة الباب
+    {x:2230, y:500, w:600, h:200},
+  ],
+  // الحفرة
+  pit: { x:900, y:500, w:200, h:300 },
+  // الصندوق القابل للدفع
+  box: { x:600, y:460, w:40, h:40, vx:0, vy:0, onGround:false },
+  // المفتاح
+  key: { x:1700, y:210, w:14, h:14, taken:false },
+  // الباب
+  door: { x:2750, y:420, w:30, h:80, open:false },
+  // لغز ميكانيكي: 3 مفاتيح ضغط
+  puzzle: [
+    { x:300, y:470, w:20, h:30, on:false },
+    { x:1300, y:470, w:20, h:30, on:false },
+    { x:2400, y:470, w:20, h:30, on:false },
+  ],
+  // أماكن الاختباء (براميل/خزائن)
+  hidespots: [
+    { x:450, y:450, w:40, h:50 },
+    { x:2000, y:450, w:40, h:50 },
+  ],
+  // حبال للتعلق
+  ropes: [
+    { x:1000, y:200, len:160 }, // فوق الحفرة
+  ]
+};
+
+// نقطة البداية بعد الموت
+const respawn = { x:120, y:300 };
+/* =========================================================
+   التصادم + تحديث اللاعب
+   ========================================================= */
+function rectsHit(a,b){
+  return a.x < b.x+b.w && a.x+a.w > b.x && a.y < b.y+b.h && a.y+a.h > b.y;
+}
+
+function solveCollisions(ent){
+  ent.onGround = false;
+  for(const p of world.platforms){
+    if(!rectsHit(ent, p)) continue;
+    const overlapX1 = (ent.x+ent.w) - p.x;
+    const overlapX2 = (p.x+p.w) - ent.x;
+    const overlapY1 = (ent.y+ent.h) - p.y;
+    const overlapY2 = (p.y+p.h) - ent.y;
+    const min = Math.min(overlapX1, overlapX2, overlapY1, overlapY2);
+    if(min === overlapY1 && ent.vy >= 0){ ent.y = p.y - ent.h; ent.vy = 0; ent.onGround = true; }
+    else if(min === overlapY2 && ent.vy < 0){ ent.y = p.y + p.h; ent.vy = 0; }
+    else if(min === overlapX1){ ent.x = p.x - ent.w; ent.vx = 0; }
+    else if(min === overlapX2){ ent.x = p.x + p.w; ent.vx = 0; }
+  }
+}
+
+function updatePlayer(dt){
+  if(player.dead) return;
+
+  // --- الاختباء ---
+  let nearHide = null;
+  for(const h of world.hidespots){
+    if(Math.abs((player.x+player.w/2)-(h.x+h.w/2)) < 30 && Math.abs((player.y+player.h)-(h.y+h.h)) < 20){
+      nearHide = h; break;
+    }
+  }
+  if(keys.hide && nearHide){ player.hiding = true; player.state='hide'; }
+  else if(!keys.hide){ player.hiding = false; }
+
+  if(player.hiding){ player.vx = 0; player.vy = 0; return; }
+
+  // --- الحركة الأفقية ---
+  let targetVx = 0;
+  if(keys.left)  { targetVx = -MOVE; player.facing = -1; }
+  if(keys.right) { targetVx =  MOVE; player.facing =  1; }
+  player.vx += (targetVx - player.vx) * Math.min(1, dt*12);
+
+  // --- القفز ---
+  if(keys.jump && player.onGround){
+    player.vy = -JUMP;
+    sfx('jump');
+  }
+
+  // --- السقوط في الحفرة = موت ---
+  if(player.y > world.pit.y + world.pit.h){
+    killPlayer(); return;
+  }
+
+  // --- الجاذبية ---
+  player.vy += GRAV * dt;
+  if(player.vy > 900) player.vy = 900;
+
+  // --- التسلق ---
+  let onClimb = false;
+  for(const p of world.platforms){
+    if(p.climb && rectsHit({x:player.x, y:player.y, w:player.w, h:player.h}, p)){
+      onClimb = true;
+      if(keys.jump || keys.up){ player.vy = -CLIMB; }
+      else if(keys.hide){ player.vy = CLIMB; }
+      else { player.vy *= 0.4; }
+    }
+  }
+
+  // --- التعلق بالحبال ---
+  for(const r of world.ropes){
+    const rx = r.x, ry1 = r.y, ry2 = r.y + r.len;
+    if(player.x+player.w > rx-4 && player.x < rx+4 && player.y < ry2 && player.y+player.h > ry1){
+      if(keys.action){
+        player.y = ry1; player.vy = 0; player.state='hang';
+        // يتأرجح ويكمل
+        if(keys.jump){ player.vy = -JUMP*0.8; player.y -= 4; }
+        return applyMove(dt);
+      }
+    }
+  }
+
+  // --- الدفع: الصندوق ---
+  const box = world.box;
+  if(rectsHit(player, box)){
+    if(player.vx > 0 && player.x+player.w < box.x+10){ box.vx = Math.max(box.vx, 120); }
+    if(player.vx < 0 && player.x > box.x+box.w-10){ box.vx = Math.min(box.vx, -120); }
+  }
+
+  // --- التقاط المفتاح ---
+  if(!world.key.taken && rectsHit(player, world.key)){
+    world.key.taken = true; showMsg('🔑 التقطت المفتاح'); sfx('pickup');
+  }
+
+  // --- تفعيل ألغاز الضغط ---
+  for(const pz of world.puzzle){
+    if(rectsHit(player, pz) || rectsHit(box, pz)){
+      if(!pz.on){ pz.on = true; sfx('click'); checkPuzzle(); }
+    }
+  }
+
+  // --- الباب ---
+  if(keys.action && world.key.taken && !world.door.open && rectsHit(player, {x:world.door.x-20,y:world.door.y,w:world.door.w+40,h:world.door.h})){
+    world.door.open = true; showMsg('🚪 فُتح الباب...'); sfx('door');
+  }
+
+  applyMove(dt);
+
+  // --- حالة الرسوم ---
+  if(!player.onGround) player.state = player.vy<0?'jump':'fall';
+  else if(Math.abs(player.vx) > 5) player.state = 'walk';
+  else player.state = 'idle';
+  player.animT += dt;
+}
+
+function applyMove(dt){
+  player.x += player.vx * dt;
+  solveCollisions(player);
+  player.y += player.vy * dt;
+  solveCollisions(player);
+}
+
+function killPlayer(){
+  player.dead = true; cam.shake = 20; sfx('die');
+  showMsg('💀 سقطت في الظلام...', 1500);
+  setTimeout(()=>{
+    player.x = respawn.x; player.y = respawn.y;
+    player.vx = player.vy = 0; player.dead = false;
+  }, 1200);
+}
+
+function checkPuzzle(){
+  if(world.puzzle.every(p=>p.on)){
+    showMsg('⚙️ فُعلت الآلية القديمة', 2500);
+    // يرفع منصة مخفية
+    world.platforms.push({x:1500, y:420, w:60, h:20});
+  }
+}
+/* =========================================================
+   تحديث الصندوق
+   ========================================================= */
+function updateBox(dt){
+  const b = world.box;
+  b.vy += GRAV * dt;
+  b.vx *= 0.88; // احتكاك
+  b.x += b.vx * dt;
+  solveCollisions(b);
+  b.y += b.vy * dt;
+  solveCollisions(b);
+}
+
+/* =========================================================
+   الوحش — يطارد اللاعب عند سماع صوت أو رؤيته
+   ========================================================= */
+const enemy = {
+  x: 1400, y: 400, w: 40, h: 70,
+  vx:0, vy:0, speed: 90,
+  state:'patrol', // patrol, hunt, search
+  dir:-1, alertT:0, patrolA:1300, patrolB:1700,
+  sight: 260, hear: 180
+};
+
+function updateEnemy(dt){
+  const e = enemy;
+  const dx = (player.x+player.w/2) - (e.x+e.w/2);
+  const dy = (player.y+player.h/2) - (e.y+e.h/2);
+  const dist = Math.hypot(dx, dy);
+
+  // هل يراك؟ (إلا إذا مختبئ)
+  const sees = !player.hiding && dist < e.sight && Math.sign(dx) === Math.sign(e.dir===0?dx:e.dir);
+  // هل يسمعك؟ (عند الجري/القفز)
+  const loud = Math.abs(player.vx) > MOVE*0.9 || !player.onGround;
+  const hears = !player.hiding && loud && dist < e.hear;
+
+  if(sees || hears){
+    e.state = 'hunt'; e.alertT = 4;
+  } else if(e.alertT > 0){
+    e.alertT -= dt;
+    if(e.alertT <= 0) e.state = 'patrol';
+  }
+
+  if(e.state === 'hunt'){
+    e.dir = dx > 0 ? 1 : -1;
+    e.vx = e.dir * e.speed * 1.6;
+    if(dist < 30 && !player.hiding){ killPlayer(); player.x = respawn.x; player.y = respawn.y; }
+  } else {
+    // دورية
+    if(e.x < e.patrolA) e.dir = 1;
+    if(e.x > e.patrolB) e.dir = -1;
+    e.vx = e.dir * e.speed;
+  }
+
+  e.vy += GRAV * dt;
+  e.x += e.vx * dt;
+  solveCollisions(e);
+  e.y += e.vy * dt;
+  solveCollisions(e);
+}
+/* =========================================================
+   الرسم
+   ========================================================= */
+function updateCamera(dt){
+  const tx = player.x + player.w/2 - W/2;
+  const ty = player.y + player.h/2 - H/2 + 60;
+  cam.x += (tx - cam.x) * Math.min(1, dt*4);
+  cam.y += (ty - cam.y) * Math.min(1, dt*4);
+  if(cam.shake > 0){ cam.shake *= 0.9; if(cam.shake<0.2) cam.shake=0; }
+}
+
+function drawBackground(){
+  // سماء/جدران بعيدة
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#0a0a10'); g.addColorStop(1,'#1a1418');
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+
+  // أعمدة بعيدة (parallax)
+  ctx.fillStyle = 'rgba(40,30,40,0.6)';
+  for(let i=0;i<10;i++){
+    const px = (i*300 - cam.x*0.3) % (W+300);
+    ctx.fillRect(px, 100, 40, H-200);
+  }
+  // ضباب
+  ctx.fillStyle = 'rgba(80,60,80,0.08)';
+  for(let i=0;i<6;i++){
+    const fx = ((i*400 + performance.now()*0.02) - cam.x*0.5) % (W+400);
+    ctx.beginPath();
+    ctx.ellipse(fx, H*0.7, 200, 40, 0, 0, Math.PI*2);
+    ctx.fill();
+  }
+}
+
+function drawWorld(){
+  ctx.save();
+  const sx = (Math.random()-0.5)*cam.shake;
+  const sy = (Math.random()-0.5)*cam.shake;
+  ctx.translate(-cam.x + sx, -cam.y + sy);
+
+  // المنصات
+  for(const p of world.platforms){
+    if(p.climb){
+      ctx.fillStyle = '#3a2a2a';
+      ctx.fillRect(p.x, p.y, p.w, p.h);
+      // تفاصيل جدار
+      ctx.strokeStyle = '#1a1010';
+      for(let i=0;i<p.h;i+=20){ ctx.beginPath(); ctx.moveTo(p.x,p.y+i); ctx.lineTo(p.x+p.w,p.y+i); ctx.stroke(); }
+    } else {
+      ctx.fillStyle = '#2a2026';
+      ctx.fillRect(p.x, p.y, p.w, p.h);
+      ctx.fillStyle = '#3a2e36';
+      ctx.fillRect(p.x, p.y, p.w, 4);
+    }
+  }
+
+  // الحفرة
+  ctx.fillStyle = '#000';
+  ctx.fillRect(world.pit.x, world.pit.y, world.pit.w, world.pit.h);
+
+  // الحبال
+  for(const r of world.ropes){
+    ctx.strokeStyle = '#6a5030'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(r.x, r.y); ctx.lineTo(r.x, r.y+r.len); ctx.stroke();
+  }
+
+  // الصندوق
+  const b = world.box;
+  ctx.fillStyle = '#6a4a28'; ctx.fillRect(b.x, b.y, b.w, b.h);
+  ctx.strokeStyle = '#3a2410'; ctx.strokeRect(b.x, b.y, b.w, b.h);
+  ctx.beginPath(); ctx.moveTo(b.x,b.y+b.h/2); ctx.lineTo(b.x+b.w,b.y+b.h/2); ctx.stroke();
+
+  // المفتاح
+  if(!world.key.taken){
+    const k = world.key;
+    ctx.fillStyle = '#e8c878';
+    ctx.beginPath(); ctx.arc(k.x+4, k.y+4, 4, 0, Math.PI*2); ctx.fill();
+    ctx.fillRect(k.x+6, k.y+3, 8, 2);
+    // توهج
+    ctx.fillStyle = 'rgba(232,200,120,0.2)';
+    ctx.beginPath(); ctx.arc(k.x+7, k.y+7, 14+Math.sin(performance.now()*0.005)*3, 0, Math.PI*2); ctx.fill();
+  }
+
+  // الباب
+  const d = world.door;
+  ctx.fillStyle = world.door.open ? '#1a1010' : '#4a2a18';
+  ctx.fillRect(d.x, d.y, d.w, d.h);
+  ctx.strokeStyle = '#2a1408'; ctx.strokeRect(d.x, d.y, d.w, d.h);
+  if(!world.door.open){
+    ctx.fillStyle = '#c9b37a';
+    ctx.fillRect(d.x+d.w-8, d.y+d.h/2, 3, 3);
+  }
+
+  // ألغاز الضغط
+  for(const pz of world.puzzle){
+    ctx.fillStyle = pz.on ? '#c9b37a' : '#555';
+    ctx.fillRect(pz.x, pz.y + (pz.on?10:0), pz.w, pz.h - (pz.on?10:0));
+  }
+
+  // أماكن الاختباء
+  for(const h of world.hidespots){
+    ctx.fillStyle = '#2a1a14';
+    ctx.fillRect(h.x, h.y, h.w, h.h);
+    ctx.strokeStyle = '#5a3a24';
+    ctx.strokeRect(h.x, h.y, h.w, h.h);
+  }
+
+  // اللاعب
+  drawPlayer();
+
+  // الوحش
+  drawEnemy();
+
+  ctx.restore();
+}
+
+function drawPlayer(){
+  const p = player;
+  if(p.hiding){
+    // اختباء: نصف شفاف داخل البرميل
+    ctx.globalAlpha = 0.4;
+  }
+  // ظل
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.beginPath(); ctx.ellipse(p.x+p.w/2, p.y+p.h+2, p.w*0.7, 3, 0, 0, Math.PI*2); ctx.fill();
+
+  // الرداء
+  ctx.fillStyle = '#1a1418';
+  ctx.fillRect(p.x, p.y+8, p.w, p.h-8);
+  // حافة الرداء تتحرك
+  const sway = Math.sin(p.animT*8) * (Math.abs(p.vx)>5?2:0);
+  ctx.beginPath();
+  ctx.moveTo(p.x, p.y+p.h);
+  ctx.lineTo(p.x+p.w, p.y+p.h);
+  ctx.lineTo(p.x+p.w+sway, p.y+p.h+4);
+  ctx.lineTo(p.x+sway, p.y+p.h+4);
+  ctx.closePath(); ctx.fill();
+
+  // الرأس (في الظل)
+  ctx.fillStyle = '#0a0608';
+  ctx.beginPath(); ctx.arc(p.x+p.w/2, p.y+8, 8, 0, Math.PI*2); ctx.fill();
+  // عينان خافتتان
+  ctx.fillStyle = 'rgba(220,200,160,0.7)';
+  const ex = p.x+p.w/2 + p.facing*2;
+  ctx.fillRect(ex-2, p.y+7, 1, 1);
+  ctx.fillRect(ex+1, p.y+7, 1, 1);
+
+  // مشي: تحريك الأرجل
+  if(p.state==='walk'){
+    const step = Math.sin(p.animT*12)*3;
+    ctx.fillStyle = '#0a0608';
+    ctx.fillRect(p.x+3, p.y+p.h-2+step, 4, 2);
+    ctx.fillRect(p.x+p.w-7, p.y+p.h-2-step, 4, 2);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawEnemy(){
+  const e = enemy;
+  // ظل أسود طويل
+  ctx.fillStyle = 'rgba(0,0,0,0.7)';
+  ctx.beginPath(); ctx.ellipse(e.x+e.w/2, e.y+e.h+3, e.w*0.8, 4, 0, 0, Math.PI*2); ctx.fill();
+
+  // الجسم
+  ctx.fillStyle = '#050305';
+  ctx.fillRect(e.x, e.y+10, e.w, e.h-10);
+  // رأس
+  ctx.beginPath(); ctx.arc(e.x+e.w/2, e.y+15, 18, 0, Math.PI*2); ctx.fill();
+  // أطراف سوداء متموجة
+  ctx.strokeStyle = '#050305'; ctx.lineWidth = 4;
+  for(let i=0;i<4;i++){
+    const t = performance.now()*0.003 + i;
+    ctx.beginPath();
+    ctx.moveTo(e.x + (i<2?0:e.w), e.y+30+i*8);
+    ctx.quadraticCurveTo(e.x + (i<2?-15:e.w+15), e.y+40+i*8 + Math.sin(t)*4, e.x + (i<2?-8:e.w+8), e.y+50+i*8);
+    ctx.stroke();
+  }
+  // عيون حمراء عند المطاردة
+  if(e.state==='hunt'){
+    ctx.fillStyle = '#c02020';
+    ctx.beginPath(); ctx.arc(e.x+e.w/2-6, e.y+14, 2.5, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(e.x+e.w/2+6, e.y+14, 2.5, 0, Math.PI*2); ctx.fill();
+    // توهج
+    ctx.fillStyle = 'rgba(200,40,40,0.15)';
+    ctx.beginPath(); ctx.arc(e.x+e.w/2, e.y+14, 40, 0, Math.PI*2); ctx.fill();
+  }
+}
+
+function drawLighting(){
+  // قناع الظلام مع ضوء حول اللاعب (مصباح خافت)
+  const px = player.x + player.w/2 - cam.x;
+  const py = player.y + player.h/2 - cam.y;
+  const r = player.hiding ? 60 : 140;
+  const g = ctx.createRadialGradient(px, py, 10, px, py, r*2.5);
+  g.addColorStop(0, 'rgba(0,0,0,0)');
+  g.addColorStop(0.4, 'rgba(0,0,0,0.3)');
+  g.addColorStop(1, 'rgba(0,0,0,0.92)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,W,H);
+
+  // حبيبات/ضوضاء خفيفة
+  ctx.fillStyle = 'rgba(200,180,140,0.02)';
+  for(let i=0;i<20;i++){
+    ctx.fillRect(Math.random()*W, Math.random()*H, 1, 1);
+  }
+}
+/* =========================================================
+   الصوت (Web Audio — بدون ملفات خارجية)
+   ========================================================= */
+let actx = null;
+function initAudio(){ if(!actx) actx = new (window.AudioContext||window.webkitAudioContext)(); }
+function sfx(type){
+  if(!actx) return;
+  const o = actx.createOscillator();
+  const g = actx.createGain();
+  o.connect(g); g.connect(actx.destination);
+  const t = actx.currentTime;
+  if(type==='jump'){ o.frequency.setValueAtTime(300,t); o.frequency.exponentialRampToValueAtTime(500,t+0.1); g.gain.setValueAtTime(0.08,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.15); o.start(t); o.stop(t+0.15); }
+  else if(type==='pickup'){ o.frequency.setValueAtTime(600,t); o.frequency.exponentialRampToValueAtTime(1000,t+0.2); g.gain.setValueAtTime(0.1,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.25); o.start(t); o.stop(t+0.25); }
+  else if(type==='click'){ o.frequency.setValueAtTime(800,t); g.gain.setValueAtTime(0.06,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.08); o.start(t); o.stop(t+0.08); }
+  else if(type==='door'){ o.type='sawtooth'; o.frequency.setValueAtTime(120,t); o.frequency.exponentialRampToValueAtTime(60,t+0.6); g.gain.setValueAtTime(0.12,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.7); o.start(t); o.stop(t+0.7); }
+  else if(type==='die'){ o.type='sawtooth'; o.frequency.setValueAtTime(200,t); o.frequency.exponentialRampToValueAtTime(40,t+0.8); g.gain.setValueAtTime(0.2,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.9); o.start(t); o.stop(t+0.9); }
+  else if(type==='hunt'){ o.type='sawtooth'; o.frequency.setValueAtTime(80,t); o.frequency.exponentialRampToValueAtTime(140,t+0.4); g.gain.setValueAtTime(0.15,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.5); o.start(t); o.stop(t+0.5); }
+}
+
+// صوت محيطي مستمر
+let ambienceStarted = false;
+function startAmbience(){
+  if(ambienceStarted || !actx) return;
+  ambienceStarted = true;
+  const o = actx.createOscillator();
+  const g = actx.createGain();
+  const f = actx.createBiquadFilter();
+  f.type='lowpass'; f.frequency.value=300;
+  o.type='sawtooth'; o.frequency.value=55;
+  g.gain.value = 0.03;
+  o.connect(f); f.connect(g); g.connect(actx.destination);
+  o.start();
+  // LFO
+  const lfo = actx.createOscillator();
+  const lfoG = actx.createGain();
+  lfo.frequency.value = 0.2; lfoG.gain.value = 10;
+  lfo.connect(lfoG); lfoG.connect(o.frequency);
+  lfo.start();
+}
+
+/* =========================================================
+   الحلقة الرئيسية
+   ========================================================= */
+let last = performance.now();
+let started = false;
+document.getElementById('title').addEventListener('click', ()=>{
+  document.getElementById('title').style.display='none';
+  initAudio(); startAmbience();
+  started = true;
+  showMsg('🕯️ اعبر الظلام... تجد المفتاح... افتح الباب', 3500);
+});
+
+let huntSfxCd = 0;
+function loop(now){
+  const dt = Math.min(0.05, (now-last)/1000);
+  last = now;
+
+  if(started){
+    updatePlayer(dt);
+    updateBox(dt);
+    updateEnemy(dt);
+    updateCamera(dt);
+
+    if(enemy.state==='hunt'){
+      huntSfxCd -= dt;
+      if(huntSfxCd<=0){ sfx('hunt'); huntSfxCd = 1.2; }
+    }
+  }
+
+  drawBackground();
+  drawWorld();
+  drawLighting();
+
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
